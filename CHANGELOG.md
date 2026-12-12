@@ -8,6 +8,11 @@
   Before, it read the mode too early and reported "Your Mac refused the command".
 - `scripts/build.sh` signs with the certificate hash, because a name can match two certificates.
 - Helper version 7: click "Allow fan control" once after the update.
+- Lower idle cost. The app asks the helper for its state every 5 s while the popover is closed,
+  and every 1 s while it is open. A closed popover does no layout work.
+  The menu bar temperature updates every 5 s.
+- The helper reads only the core, SSD and battery sensors, and finds them once.
+  It asks the SMC for each key type once and reads fan targets again only after a write.
 
 ## 1.0.0 — 2026-11-27
 

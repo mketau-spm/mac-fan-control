@@ -4,12 +4,50 @@ import SwiftUI
 // Everything rare lives in the gear menu. All text comes from Localization/<lang>.lproj via L().
 
 struct MenuBarLabel: View {
-    @ObservedObject var model: AppModel
+    @ObservedObject var status: MenuBarStatus
     var body: some View {
         HStack(spacing: 3) {
-            Image(systemName: model.state?.mode == "failsafe" ? "fan.badge.automatic" : "fan")
-            if model.showMenuTemp {
-                Text(verbatim: model.menuTitle).monospacedDigit()
+            Image(systemName: status.failsafe ? "fan.badge.automatic" : "fan")
+            if status.showTemp {
+                Text(verbatim: status.title).monospacedDigit()
+            }
+        }
+    }
+}
+
+/// Reports whether the window that holds this view is on screen.
+/// The menu bar window stays alive when closed, so onAppear and onDisappear are not enough.
+struct WindowVisibility: NSViewRepresentable {
+    var onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> Tracker { Tracker(onChange: onChange) }
+    func updateNSView(_ view: Tracker, context: Context) { view.onChange = onChange }
+
+    final class Tracker: NSView {
+        var onChange: (Bool) -> Void
+        private var observer: NSObjectProtocol?
+
+        init(onChange: @escaping (Bool) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = window.map {
+                NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: $0,
+                                                       queue: .main) { [weak self] _ in self?.report() }
+            }
+            report()
+        }
+
+        // Async: this can run inside a SwiftUI update, which must not publish changes.
+        private func report() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                onChange(window?.occlusionState.contains(.visible) == true)
             }
         }
     }
@@ -56,6 +94,7 @@ struct PopoverView: View {
         .frame(width: 300)
         // Solid fill over the system's translucent popover material: nothing shows through.
         .background(Color(nsColor: .windowBackgroundColor))
+        .background(WindowVisibility { visible in model.popoverVisible = visible })
     }
 
     // MARK: header — temperature, fan speed, switch
