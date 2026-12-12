@@ -49,7 +49,8 @@ fi
 cp "$BUILD/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "▸ sign"
-IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')
+# SHA-1 hash, not the name: a name can match two certificates.
+IDENTITY=$(security find-identity -v -p codesigning | awk '/Apple Development|Developer ID Application/ {print $2; exit}')
 IDENTITY=${IDENTITY:--}
 codesign --force --options runtime --timestamp=none -s "$IDENTITY" "$APP/Contents/Resources/fancurved"
 codesign --force --options runtime --timestamp=none -s "$IDENTITY" "$APP"

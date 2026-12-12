@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- At 0 % the fans go back to macOS, so macOS can stop idle fans.
+  A manual target cannot go below the fan minimum.
+- M1–M4: the helper waits up to 1 s for the SMC to confirm manual mode.
+  Before, it read the mode too early and reported "Your Mac refused the command".
+- `scripts/build.sh` signs with the certificate hash, because a name can match two certificates.
+- Helper version 7: click "Allow fan control" once after the update.
+
 ## 1.0.0 — 2026-11-27
 
 First public release.

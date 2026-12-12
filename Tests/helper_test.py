@@ -57,7 +57,7 @@ FAST = {"FANCURVE_FAKE_RAMP": "20,3"}  # quick slew so curve tests don't wait a 
 p, path = start({"FANCURVE_FAKE_TEMP": "50", **FAST})
 check("socket is owner-only (0600)", oct(os.stat(path).st_mode & 0o777) == "0o600", oct(os.stat(path).st_mode))
 c = Conn(path)
-check("hello returns version", c.req({"cmd": "hello"}).get("version") == 5)
+check("hello returns version", c.req({"cmd": "hello"}).get("version") == 7)
 s = c.req({"cmd": "state"})
 check("state before control is auto", s["mode"] == "auto", s["mode"])
 check("state has 2 fans", len(s["fans"]) == 2)
@@ -179,15 +179,22 @@ s = c.req({"cmd": "control", "enabled": True, "points": [[40, 0], [60, 4]]})
 check("throttle: new curve is written at once", s["applied"] == s["pct"], (s["applied"], s["pct"]))
 c.close(); p.terminate(); p.wait(3)
 
-p, path = start(FAST)  # fresh helper: start at 4 %, then fall to the minimum
+# --- 0 %: fans go back to macOS (it can stop them), control continues
+p, path = start(FAST)  # fresh helper: start at 4 %, then fall to 0 %
 c = Conn(path)
 c.req({"cmd": "fake-temp", "value": 60})
 s = c.req({"cmd": "control", "enabled": True, "points": [[40, 0], [60, 4]]})
-check("throttle: starts at 4 %", s["applied"] == 4.0, s["applied"])
-c.req({"cmd": "fake-temp", "value": 40})  # want 0 %: 4 → 1 (held, < 3 s) → 0 = min (written at once)
+check("idle: starts at 4 % in manual", s["applied"] == 4.0 and s["fans"][0]["manual"] is True, s)
+c.req({"cmd": "fake-temp", "value": 40})  # want 0 %: 4 → 1 → 0 at 3 %/s
 time.sleep(2.2)
 s = st()
-check("throttle: reaching the minimum is written without waiting", T(s) == MIN0, T(s))
+check("idle: at 0 % fans go back to macOS at once", s["pct"] == 0.0 and s["mode"] == "curve"
+      and not any(f["manual"] for f in s["fans"]), (s["pct"], s["mode"], s["fans"]))
+c.req({"cmd": "fake-temp", "value": 60})
+time.sleep(1.2)
+s = st()
+check("idle: above 0 % the curve takes the fans again at once", s["pct"] > 0 and s["applied"] == s["pct"]
+      and all(f["manual"] for f in s["fans"]), (s["pct"], s["applied"], s["fans"]))
 c.close(); p.terminate(); p.wait(3)
 
 # --- thermal inertia: the curve follows a smoothed temperature
