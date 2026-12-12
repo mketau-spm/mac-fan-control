@@ -26,7 +26,7 @@
 #include <errno.h>
 #include <math.h>
 
-#define HELPER_VERSION 7
+#define HELPER_VERSION 8
 #define MAX_CLIENTS 8
 #define MAX_POINTS 12
 // Fail-safe: 100 % at once. Apple Silicon cores run at 95–100 °C under heavy load by design,

@@ -57,7 +57,7 @@ FAST = {"FANCURVE_FAKE_RAMP": "20,3"}  # quick slew so curve tests don't wait a 
 p, path = start({"FANCURVE_FAKE_TEMP": "50", **FAST})
 check("socket is owner-only (0600)", oct(os.stat(path).st_mode & 0o777) == "0o600", oct(os.stat(path).st_mode))
 c = Conn(path)
-check("hello returns version", c.req({"cmd": "hello"}).get("version") == 7)
+check("hello returns version", c.req({"cmd": "hello"}).get("version") == 8)
 s = c.req({"cmd": "state"})
 check("state before control is auto", s["mode"] == "auto", s["mode"])
 check("state has 2 fans", len(s["fans"]) == 2)
