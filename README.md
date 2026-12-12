@@ -84,6 +84,7 @@ speed takes about 50 s, so you hear the fans grow instead of switch on.
 ## Safety
 
 - Fan speed always stays between Apple's minimum and maximum for each fan.
+- At 0 % on the curve the fans go back to macOS, so idle fans can stop.
 - Average core temperature ≥ 95 °C or any core ≥ 105 °C → fans go to 100 % at once, and stay
   there until the average is below 90 °C and every core below 100 °C. This uses the real
   temperature, never the smoothed one. Apple Silicon cores run at 95–100 °C under heavy load

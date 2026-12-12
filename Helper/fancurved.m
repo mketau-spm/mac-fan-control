@@ -26,7 +26,7 @@
 #include <errno.h>
 #include <math.h>
 
-#define HELPER_VERSION 5
+#define HELPER_VERSION 7
 #define MAX_CLIENTS 8
 #define MAX_POINTS 12
 // Fail-safe: 100 % at once. Apple Silicon cores run at 95–100 °C under heavy load by design,
@@ -214,6 +214,8 @@ static NSString *fanSet(int i, double rpm, double mn, double mx) {
     if (!modeKey(k, i)) return @"no fan mode key on this Mac";
     if (smcReadNum(k) != 1) {
         int r = smcWriteNum(k, 1);
+        // M1-M4 SMC applies the mode a few hundred ms after the write.
+        for (int t = 0; r == 0 && t < 20 && smcReadNum(k) != 1; t++) usleep(50000);
         if (r != 0 || smcReadNum(k) != 1)
             return [NSString stringWithFormat:@"SMC refused manual mode (0x%x)%@", r, geteuid() ? @", helper is not root" : @""];
     }
@@ -318,7 +320,13 @@ static void tick(void) {
         else pct = fmax(want, pct - rampDown * dt);
         BOOL urgent = forceWrite || failsafe != wasFailsafe;
         BOOL wrote = NO;
-        for (int i = 0; i < n && !lastError; i++) {
+        if (pct <= 0 && !failsafe) {
+            // A manual target cannot go below the minimum, but macOS stops idle fans.
+            if (manualActive) fansAuto();
+            manualActive = NO; appliedPct = 0;
+            for (int i = 0; i < 4; i++) writtenRPM[i] = NAN;
+        }
+        else for (int i = 0; i < n && !lastError; i++) {
             if (isnan(fans[i].min) || isnan(fans[i].max)) continue;
             double rpm = fmax(fans[i].min, fmin(fans[i].max, fans[i].min + pct / 100 * (fans[i].max - fans[i].min)));
             if (!needsWrite(i, rpm, fans[i].min, fans[i].max, urgent)) continue;
