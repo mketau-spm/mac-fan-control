@@ -2,13 +2,25 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
+/// What the menu bar icon shows. Changes only when the shown text or icon changes.
+@MainActor
+final class MenuBarStatus: ObservableObject {
+    @Published var title = "—"
+    @Published var failsafe = false
+    @Published var showTemp = true
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     enum HelperStatus: Equatable { case connecting, missing, outdated(Int), connected }
 
     // Helper
     @Published private(set) var helperStatus: HelperStatus = .connecting
+    /// Published only while the popover is visible: a hidden popover must not lay itself out every second.
     @Published private(set) var state: HelperState?
+    private var latestState: HelperState?
+    /// The menu bar label has its own object, so a new temperature does not touch the popover.
+    let menuBar = MenuBarStatus()
     @Published private(set) var rejection: String?
     @Published private(set) var installing = false
     @Published var installError: String?
@@ -33,7 +45,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Show the average temperature next to the fan icon in the menu bar.
-    @Published var showMenuTemp: Bool { didSet { defaults.set(showMenuTemp, forKey: Keys.showTemp) } }
+    @Published var showMenuTemp: Bool { didSet { defaults.set(showMenuTemp, forKey: Keys.showTemp); updateMenuBar() } }
 
     private enum Keys { static let selected = "selectedProfile", enabled = "controlEnabled", showTemp = "showMenuTemp", response = "response" }
     private let defaults: UserDefaults
@@ -43,6 +55,17 @@ final class AppModel: ObservableObject {
     private var needsPush = true
     private var busy = false
     private var timer: Timer?
+
+    /// Poll the helper often only while someone looks at the numbers. The helper drives the fans
+    /// on its own 1 s loop; the app only has to stay connected.
+    var popoverVisible = false {
+        didSet {
+            guard popoverVisible != oldValue else { return }
+            if popoverVisible { publishState(); tick() }
+            start()
+        }
+    }
+    private var pollInterval: TimeInterval { popoverVisible ? 1 : 5 }
 
     init(socketPath: String? = nil, store: ProfileStore = .standard, defaults: UserDefaults = .standard, autostart: Bool = true) {
         let env = ProcessInfo.processInfo.environment
@@ -60,7 +83,8 @@ final class AppModel: ObservableObject {
         self.enabled = defaults.object(forKey: Keys.enabled) == nil || defaults.bool(forKey: Keys.enabled)
         self.showMenuTemp = defaults.object(forKey: Keys.showTemp) == nil || defaults.bool(forKey: Keys.showTemp)
         self.response = defaults.string(forKey: Keys.response).flatMap(Response.init) ?? .smooth
-        if autostart { start() }
+        updateMenuBar()
+        if autostart { start(); tick() }
     }
 
     // MARK: - Derived
@@ -84,9 +108,18 @@ final class AppModel: ObservableObject {
     }
     var isOutdated: Bool { if case .outdated = helperStatus { return true }; return false }
 
-    var menuTitle: String {
-        guard helperStatus != .missing, let t = avgTemp else { return helperStatus == .missing ? "!" : "—" }
-        return "\(Int(t.rounded()))°"
+    private func updateMenuBar() {
+        let t = latestState?.cpu.avg
+        let title = helperStatus == .missing ? "!" : t.map { "\(Int($0.rounded()))°" } ?? "—"
+        let failsafe = latestState?.mode == "failsafe"
+        if menuBar.title != title { menuBar.title = title }
+        if menuBar.failsafe != failsafe { menuBar.failsafe = failsafe }
+        if menuBar.showTemp != showMenuTemp { menuBar.showTemp = showMenuTemp }
+    }
+
+    private func publishState() {
+        if state != latestState { state = latestState }
+        updateRPM()
     }
 
     /// Fan control is not usable yet: no helper, or an old one that has to be replaced.
@@ -96,10 +129,12 @@ final class AppModel: ObservableObject {
 
     func start() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        tick()
+        t.tolerance = pollInterval * 0.2  // lets macOS group this wakeup with others
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private func kick() {
@@ -150,8 +185,9 @@ final class AppModel: ObservableObject {
                 if push { self.rejection = rejection }
                 if self.needsPush && status == .connected { self.kick() }  // edits made while this tick ran
                 if self.helperStatus != status { self.helperStatus = status }
-                self.state = newState
-                self.updateRPM()
+                self.latestState = newState
+                self.updateMenuBar()
+                if self.popoverVisible { self.publishState() }
             }
         }
     }
@@ -167,6 +203,7 @@ final class AppModel: ObservableObject {
             let client = self.client
             queue.async { client.disconnect() }  // the client is only used on its queue
             helperStatus = .connecting
+            updateMenuBar()
             needsPush = true
             try? await Task.sleep(nanoseconds: 700_000_000)
             tick()

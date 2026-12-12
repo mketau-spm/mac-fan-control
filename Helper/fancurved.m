@@ -69,31 +69,54 @@ extern double IOHIDEventGetFloatValue(IOHIDEventRef, int32_t);
 
 typedef struct { double avg, hot, ssd, battery; int n; } Temps;
 
-static Temps readTemps(void) {
+enum { kDie, kNand, kBattery, kKinds };
+static CFMutableArrayRef sensors[kKinds];  // services sorted by kind once; other sensors are never read
+
+static void findSensors(void) {
     static IOHIDEventSystemClientRef hid;
-    static CFArrayRef services;
     if (!hid) {
         hid = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
         NSDictionary *m = @{@"PrimaryUsagePage": @0xff00, @"PrimaryUsage": @5};
         IOHIDEventSystemClientSetMatching(hid, (__bridge CFDictionaryRef)m);
-        services = IOHIDEventSystemClientCopyServices(hid);
     }
-    Temps t = {NAN, NAN, NAN, NAN, 0};
-    double sum = 0;
-    CFIndex count = services ? CFArrayGetCount(services) : 0;
+    for (int k = 0; k < kKinds; k++) {
+        if (sensors[k]) CFRelease(sensors[k]);
+        sensors[k] = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    }
+    NSArray *all = (__bridge_transfer NSArray *)IOHIDEventSystemClientCopyServices(hid);
+    for (id sc in all) {
+        NSString *name = (__bridge_transfer NSString *)IOHIDServiceClientCopyProperty((__bridge IOHIDServiceClientRef)sc, CFSTR("Product"));
+        int k = [name hasPrefix:@"PMU tdie"] ? kDie : [name hasPrefix:@"NAND"] ? kNand : [name hasPrefix:@"gas gauge"] ? kBattery : -1;
+        if (k >= 0) CFArrayAppendValue(sensors[k], (__bridge CFTypeRef)sc);
+    }
+}
+
+// Highest valid reading of one kind; the sum and count of valid readings go to *sum and *n.
+static double readKind(int kind, double *sum, int *n) {
+    double hot = NAN;
+    CFIndex count = CFArrayGetCount(sensors[kind]);
     for (CFIndex i = 0; i < count; i++) {
-        IOHIDServiceClientRef sc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
-        CFTypeRef nameRef = IOHIDServiceClientCopyProperty(sc, CFSTR("Product"));
-        NSString *name = nameRef ? (__bridge_transfer NSString *)nameRef : @"";
-        IOHIDEventRef e = IOHIDServiceClientCopyEvent(sc, kIOHIDEventTypeTemperature, 0, 0);
+        IOHIDEventRef e = IOHIDServiceClientCopyEvent((IOHIDServiceClientRef)CFArrayGetValueAtIndex(sensors[kind], i),
+                                                      kIOHIDEventTypeTemperature, 0, 0);
         if (!e) continue;
         double v = IOHIDEventGetFloatValue(e, kIOHIDEventTypeTemperature << 16);
         CFRelease(e);
         if (v < -50 || v > 150) continue;  // unused sensors report garbage
-        if ([name hasPrefix:@"PMU tdie"]) { sum += v; t.n++; if (isnan(t.hot) || v > t.hot) t.hot = v; }
-        else if ([name hasPrefix:@"NAND"]) { if (isnan(t.ssd) || v > t.ssd) t.ssd = v; }
-        else if ([name hasPrefix:@"gas gauge"]) { if (isnan(t.battery) || v > t.battery) t.battery = v; }
+        if (sum) *sum += v;
+        if (n) (*n)++;
+        if (isnan(hot) || v > hot) hot = v;
     }
+    return hot;
+}
+
+static Temps readTemps(void) {
+    // Sensors can register after the helper starts at boot: look again until core sensors show up.
+    if (!sensors[kDie] || CFArrayGetCount(sensors[kDie]) == 0) findSensors();
+    Temps t = {NAN, NAN, NAN, NAN, 0};
+    double sum = 0;
+    t.hot = readKind(kDie, &sum, &t.n);
+    t.ssd = readKind(kNand, NULL, NULL);
+    t.battery = readKind(kBattery, NULL, NULL);
     if (t.n) t.avg = sum / t.n;
     const char *ft = getenv("FANCURVE_FAKE_TEMP");
     double forced = !isnan(fakeTemp) ? fakeTemp : (ft && *ft ? atof(ft) : NAN);
@@ -131,11 +154,22 @@ static int smcCall(SMCKeyData *in, SMCKeyData *out) {
     return (unsigned char)out->result;
 }
 
+// Key type and size never change, so each key is asked for once. Failures are not kept.
+#define INFO_CACHE 40
+static struct { UInt32 key; SMCKeyInfo info; } infoCache[INFO_CACHE];
+static int infoCached = 0;
+
 static int smcInfo(const char *key, SMCKeyInfo *info) {
+    UInt32 k = fcc(key);
+    for (int i = 0; i < infoCached; i++)
+        if (infoCache[i].key == k) { *info = infoCache[i].info; return 0; }
     SMCKeyData in = {0}, out = {0};
-    in.key = fcc(key); in.data8 = kSMCKeyInfoCmd;
+    in.key = k; in.data8 = kSMCKeyInfoCmd;
     int r = smcCall(&in, &out);
-    if (r == 0) *info = out.keyInfo;
+    if (r == 0) {
+        *info = out.keyInfo;
+        if (infoCached < INFO_CACHE) { infoCache[infoCached].key = k; infoCache[infoCached].info = out.keyInfo; infoCached++; }
+    }
     return r;
 }
 
@@ -169,11 +203,14 @@ static void fkey(char *buf, int fan, const char *suffix) { snprintf(buf, 5, "F%d
 
 // Mode key: "F<n>md" on M5, "F<n>Md" on earlier Apple Silicon.
 static BOOL modeKey(char *buf, int fan) {
+    static const char *found;  // the suffix that worked; the same for all fans of a Mac
     SMCKeyInfo info;
+    if (found) { fkey(buf, fan, found); return smcInfo(buf, &info) == 0; }
     fkey(buf, fan, "md");
-    if (smcInfo(buf, &info) == 0) return YES;
+    if (smcInfo(buf, &info) == 0) { found = "md"; return YES; }
     fkey(buf, fan, "Md");
-    return smcInfo(buf, &info) == 0;
+    if (smcInfo(buf, &info) == 0) { found = "Md"; return YES; }
+    return NO;
 }
 
 // ============================================================ fans (real or fake)
@@ -181,10 +218,21 @@ typedef struct { double actual, min, max, target; BOOL manual; } Fan;
 static Fan fakeFans[2] = {{1350, 1350, 5349, 1350, NO}, {1350, 1350, 5777, 1350, NO}};
 
 static int fanCount(void) {
+    static int count = -1;  // fans do not come and go
     if (fake) return 2;
+    if (count >= 0) return count;
     if (!smcOpen()) return 0;
     double n = smcReadNum("FNum");
-    return isnan(n) ? 0 : (int)fmin(n, 4);
+    if (isnan(n)) return 0;
+    return count = (int)fmin(n, 4);
+}
+
+static BOOL fansTouched = NO;  // a mode or target was written during this tick
+
+static void fanReadTarget(int i, Fan *f) {
+    char k[5];
+    fkey(k, i, "Tg"); f->target = smcReadNum(k);
+    f->manual = modeKey(k, i) && smcReadNum(k) >= 1;
 }
 
 static Fan fanRead(int i) {
@@ -198,8 +246,7 @@ static Fan fanRead(int i) {
     fkey(k, i, "Ac"); f.actual = smcReadNum(k);
     fkey(k, i, "Mn"); f.min = smcReadNum(k);
     fkey(k, i, "Mx"); f.max = smcReadNum(k);
-    fkey(k, i, "Tg"); f.target = smcReadNum(k);
-    f.manual = modeKey(k, i) && smcReadNum(k) >= 1;
+    fanReadTarget(i, &f);
     return f;
 }
 
@@ -212,6 +259,7 @@ static NSString *fanSet(int i, double rpm, double mn, double mx) {
     }
     char k[5];
     if (!modeKey(k, i)) return @"no fan mode key on this Mac";
+    fansTouched = YES;
     if (smcReadNum(k) != 1) {
         int r = smcWriteNum(k, 1);
         // M1-M4 SMC applies the mode a few hundred ms after the write.
@@ -230,6 +278,7 @@ static void fansAuto(void) {
         if (fake) { fakeFans[i].manual = NO; continue; }
         char k[5];
         if (modeKey(k, i)) smcWriteNum(k, 0);
+        fansTouched = YES;
     }
 }
 
@@ -251,7 +300,13 @@ static double lastWrite = -1e9;
 static BOOL forceWrite = YES;
 static double now(void);
 static NSString *lastError = nil;
-static NSDictionary *lastState = nil;
+// Last tick's readings. The JSON state is built from them only when a client asks.
+static BOOL haveState = NO;
+static Temps lastTemps;
+static Fan lastFans[4];
+static int lastFanCount = 0;
+static double lastEff = NAN;
+static NSString *lastMode = nil;
 static double response = 0;           // rise time constant, s
 static double smoothT = NAN;          // temperature the curve sees; NaN = start from the raw value
 static double lastSmooth = NAN;       // time of the last smoothing step
@@ -299,6 +354,7 @@ static BOOL needsWrite(int i, double rpm, double mn, double mx, BOOL urgent) {
 static id jnum(double v, double scale) { return isnan(v) ? (id)[NSNull null] : @(round(v * scale) / scale); }
 
 static void tick(void) {
+    fansTouched = NO;
     Temps t = readTemps();
     int n = fanCount();
     Fan fans[4];
@@ -341,18 +397,28 @@ static void tick(void) {
         giveBack();
     }
     for (int i = 0; i < n; i++) {  // report what the fans look like after our writes
-        Fan f = fanRead(i);
-        fans[i].target = f.target; fans[i].manual = f.manual;
+        if (fake) { Fan f = fanRead(i); fans[i].target = f.target; fans[i].manual = f.manual; }
+        else if (fansTouched) fanReadTarget(i, &fans[i]);
     }
 
-    NSString *mode = lastError ? @"error" : !control ? @"auto" : failsafe ? @"failsafe" : @"curve";
+    lastMode = lastError ? @"error" : !control ? @"auto" : failsafe ? @"failsafe" : @"curve";
+    lastTemps = t; lastFanCount = n; lastEff = eff;
+    memcpy(lastFans, fans, sizeof(Fan) * n);
+    haveState = YES;
+}
+
+static NSDictionary *buildState(void) {
+    if (!haveState) return @{};
+    Temps t = lastTemps;
     NSMutableArray *fa = [NSMutableArray array];
-    for (int i = 0; i < n; i++)
-        [fa addObject:@{@"actual": jnum(fans[i].actual, 1), @"min": jnum(fans[i].min, 1), @"max": jnum(fans[i].max, 1),
-                        @"target": jnum(fans[i].target, 1), @"manual": [NSNumber numberWithBool:fans[i].manual]}];
-    lastState = @{
-        @"version": @HELPER_VERSION, @"mode": mode, @"error": lastError ?: [NSNull null],
-        @"cpu": @{@"avg": jnum(t.avg, 10), @"max": jnum(t.hot, 10), @"sensors": @(t.n), @"effective": jnum(eff, 10)},
+    for (int i = 0; i < lastFanCount; i++) {
+        Fan f = lastFans[i];
+        [fa addObject:@{@"actual": jnum(f.actual, 1), @"min": jnum(f.min, 1), @"max": jnum(f.max, 1),
+                        @"target": jnum(f.target, 1), @"manual": [NSNumber numberWithBool:f.manual]}];
+    }
+    return @{
+        @"version": @HELPER_VERSION, @"mode": lastMode, @"error": lastError ?: [NSNull null],
+        @"cpu": @{@"avg": jnum(t.avg, 10), @"max": jnum(t.hot, 10), @"sensors": @(t.n), @"effective": jnum(lastEff, 10)},
         @"response": @(response),
         @"ssd": jnum(t.ssd, 10), @"battery": jnum(t.battery, 10),
         @"fans": fa, @"pct": jnum(pct, 10), @"applied": jnum(appliedPct, 10), @"fake": @(fake),
@@ -395,7 +461,7 @@ static void sendJSON(int fd, NSDictionary *d) {
 }
 
 static NSDictionary *stateFor(int fd) {
-    NSMutableDictionary *d = [(lastState ?: @{}) mutableCopy];
+    NSMutableDictionary *d = [buildState() mutableCopy];
     d[@"controlling"] = [NSNumber numberWithBool:controller == fd];
     d[@"ok"] = @YES;
     return d;
@@ -413,7 +479,7 @@ static void handle(int fd, NSData *line) {
     if (![req isKindOfClass:NSDictionary.class]) { sendJSON(fd, @{@"ok": @NO, @"error": @"bad json"}); return; }
     id cmd = req[@"cmd"];  // compared with isEqual:, so a non-string just falls through
     if ([cmd isEqual:@"hello"]) { sendJSON(fd, @{@"ok": @YES, @"version": @HELPER_VERSION}); return; }
-    if ([cmd isEqual:@"state"]) { if (!lastState) tick(); sendJSON(fd, stateFor(fd)); return; }
+    if ([cmd isEqual:@"state"]) { if (!haveState) tick(); sendJSON(fd, stateFor(fd)); return; }
     if ([cmd isEqual:@"release"]) {
         if (controller == fd) { controller = -1; giveBack(); }
         tick(); sendJSON(fd, stateFor(fd)); return;
@@ -521,7 +587,7 @@ int main(int argc, const char **argv) {
                 @autoreleasepool { tick(); }
                 next = now() + 1.0;
             }
-            if (!nclients) { giveBack(); lastState = nil; smoothT = NAN; next = now(); }
+            if (!nclients) { giveBack(); haveState = NO; smoothT = NAN; next = now(); }
         }
         fansAuto();
     }

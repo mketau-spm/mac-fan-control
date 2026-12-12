@@ -8,7 +8,7 @@ struct FanCurveApp: App {
         MenuBarExtra {
             PopoverView().environmentObject(model)
         } label: {
-            MenuBarLabel(model: model)
+            MenuBarLabel(status: model.menuBar)
         }
         .menuBarExtraStyle(.window)
     }
